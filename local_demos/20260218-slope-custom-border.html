@@ -464,6 +464,9 @@
               float dzdx = (c + 2.0 * f + i) - (a + 2.0 * d + g);
               float dzdy = (g + 2.0 * h + i) - (a + 2.0 * b + c);
 
+              // Borders are backfilled here, but: LINEAR filtering interpolates encoded bytes (use NEAREST),
+              // tileSize should be 512, and only x is divided by cos(lat) (Mercator needs both).
+              // Fixed version: 20261115-slope-custom-6.html; see also 20260314-slope.html.
               float tileSize = 510.0;
               vec2 deriv = vec2(dzdx, dzdy) * tileSize / pow(2.0, 28.2562 - u_zoom);
               deriv.x = deriv.x / max(cos(radians(u_lat)), 0.0001);

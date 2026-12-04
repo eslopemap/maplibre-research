@@ -117,6 +117,10 @@
     const MAX_STEP_STOPS = 16;
     const DEM_MAX_Z = 14;
     const TILE_SIZE = 512;
+    // DEM texture = tile + 1px border taken from the 8 neighbouring tiles, so the
+    // Horn kernel sees real data at tile edges (no seams).
+    const PADDED_SIZE = TILE_SIZE + 2;
+
 
     const ANALYSIS_COLOR = {
       slope: [
@@ -219,11 +223,11 @@
       return `linear-gradient(to right, ${parts.join(', ')})`;
     }
 
-    function tileCenterLat(y, z) {
+    /** [north, south] latitude in degrees of tile row y at zoom z. */
+    function tileLatRange(y, z) {
       const n = Math.pow(2, z);
-      const northRad = Math.atan(Math.sinh(Math.PI * (1 - 2 * y / n)));
-      const southRad = Math.atan(Math.sinh(Math.PI * (1 - 2 * (y + 1) / n)));
-      return (northRad + southRad) * 0.5 * 180 / Math.PI;
+      const lat = (row) => Math.atan(Math.sinh(Math.PI * (1 - 2 * row / n))) * 180 / Math.PI;
+      return [lat(y), lat(y + 1)];
     }
 
     /**
@@ -251,7 +255,7 @@
         uniform sampler2D u_dem;
         uniform int u_mode;
         uniform float u_zoom;
-        uniform float u_lat;
+        uniform vec2 u_lat_range;
         uniform vec2 u_texel;
         uniform int u_step_count;
         uniform float u_step_values[${MAX_STEP_STOPS}];
@@ -266,11 +270,12 @@
         }
 
         float elevationAt(vec2 uv) {
-          vec2 clamped = clamp(uv, vec2(0.0), vec2(1.0));
-          return decodeTerrarium(texture2D(u_dem, clamped));
+          return decodeTerrarium(texture2D(u_dem, uv));
         }
 
-        vec2 hornDeriv(vec2 uv) {
+        // uv: output-tile coordinates in [0, 1]; samples the padded DEM texture.
+        vec2 hornDeriv(vec2 tileUv) {
+          vec2 uv = (tileUv * ${TILE_SIZE}.0 + 1.0) / ${PADDED_SIZE}.0;
           vec2 e = u_texel;
 
           float a = elevationAt(uv + vec2(-e.x, -e.y));
@@ -285,10 +290,10 @@
           float dzdx = (c + 2.0 * f + i) - (a + 2.0 * d + g);
           float dzdy = (g + 2.0 * h + i) - (a + 2.0 * b + c);
 
-          float tileSize = 510.0;
-          vec2 deriv = vec2(dzdx, dzdy) * tileSize / pow(2.0, 28.2562 - u_zoom);
-          deriv.x = deriv.x / max(cos(radians(u_lat)), 0.0001);
-          return deriv;
+          // Mercator pixels are square: ground size shrinks by cos(lat) on both axes.
+          float lat = mix(u_lat_range.x, u_lat_range.y, tileUv.y);
+          vec2 deriv = vec2(dzdx, dzdy) * ${TILE_SIZE}.0 / pow(2.0, 28.2562 - u_zoom);
+          return deriv / max(cos(radians(lat)), 0.0001);
         }
 
         vec3 colorFromStep(float value) {
@@ -338,12 +343,12 @@
       const u = (name) => gl.getUniformLocation(program, name);
       const uMode = u('u_mode');
       const uZoom = u('u_zoom');
-      const uLat = u('u_lat');
+      const uLatRange = u('u_lat_range');
       const uStepCount = u('u_step_count');
       const uStepValues = u('u_step_values');
       const uStepColors = u('u_step_colors');
       gl.uniform1i(u('u_dem'), 0);
-      gl.uniform2f(u('u_texel'), 1 / TILE_SIZE, 1 / TILE_SIZE);
+      gl.uniform2f(u('u_texel'), 1 / PADDED_SIZE, 1 / PADDED_SIZE);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
@@ -354,21 +359,29 @@
       const texture = gl.createTexture();
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      // NEAREST: encoded Terrarium values must never be interpolated.
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
       gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, PADDED_SIZE, PADDED_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       gl.viewport(0, 0, TILE_SIZE, TILE_SIZE);
 
-      /** Render a decoded DEM tile to an ImageBitmap (synchronous, so the shared context is safe). */
-      return function render(demBitmap, mode, z, y) {
+      /**
+       * Render a DEM tile plus its 1px border strips ({bitmap, dx, dy} placed in the
+       * padded texture) to an ImageBitmap (synchronous, so the shared context is safe).
+       */
+      return function render(demBitmap, borderStrips, mode, z, y) {
         const ramp = PARSED_RAMPS[mode];
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, demBitmap);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, demBitmap);
+        for (const {bitmap, dx, dy} of borderStrips) {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, dx, dy, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+        }
         gl.uniform1i(uMode, mode === 'slope' ? 0 : 1);
         gl.uniform1f(uZoom, z);
-        gl.uniform1f(uLat, tileCenterLat(y, z));
+        gl.uniform2fv(uLatRange, tileLatRange(y, z));
         gl.uniform1i(uStepCount, ramp.stepCount);
         gl.uniform1fv(uStepValues, ramp.values);
         gl.uniform3fv(uStepColors, ramp.colors);
@@ -379,15 +392,58 @@
 
     const renderAnalysisTile = createAnalysisRenderer();
 
-    /** Fetch a DEM tile and render it to an opaque slope/aspect color ImageBitmap. */
-    async function loadAnalysisTile(mode, z, x, y, signal) {
+    const DECODE_OPTIONS = {premultiplyAlpha: 'none', colorSpaceConversion: 'none'};
+
+    async function fetchDemBlob(z, x, y, signal) {
       const response = await fetch(demTileUrl(z, x, y), {mode: 'cors', cache: 'force-cache', signal});
       if (!response.ok) throw new Error(`DEM tile ${z}/${x}/${y}: HTTP ${response.status}`);
-      const dem = await createImageBitmap(await response.blob(), {premultiplyAlpha: 'none', colorSpaceConversion: 'none'});
+      return response.blob();
+    }
+
+    // For each neighbour [di, dj]: the 1px strip [sx, sy, sw, sh] of it that fills
+    // the padded texture border at [dx, dy].
+    const S = TILE_SIZE;
+    const NEIGHBOURS = [
+      [-1, -1, S - 1, S - 1, 1, 1, 0, 0],
+      [0, -1, 0, S - 1, S, 1, 1, 0],
+      [1, -1, 0, S - 1, 1, 1, S + 1, 0],
+      [-1, 0, S - 1, 0, 1, S, 0, 1],
+      [1, 0, 0, 0, 1, S, S + 1, 1],
+      [-1, 1, S - 1, 0, 1, 1, 0, S + 1],
+      [0, 1, 0, 0, S, 1, 1, S + 1],
+      [1, 1, 0, 0, 1, 1, S + 1, S + 1]
+    ];
+
+    /** Border strip from a neighbour tile, or the centre tile's own edge if the neighbour is missing. */
+    async function borderStrip(centerBlob, z, x, y, [di, dj, sx, sy, sw, sh, dx, dy], signal) {
+      const n = Math.pow(2, z);
+      const ny = y + dj;
+      let blob = null;
+      if (ny >= 0 && ny < n) {
+        blob = await fetchDemBlob(z, (x + di + n) % n, ny, signal).catch((e) => {
+          if (signal.aborted) throw e;
+          return null;
+        });
+      }
+      const bitmap = blob ?
+        await createImageBitmap(blob, sx, sy, sw, sh, DECODE_OPTIONS) :
+        await createImageBitmap(centerBlob,
+          Math.min(Math.max(dx - 1, 0), S - 1), Math.min(Math.max(dy - 1, 0), S - 1), sw, sh, DECODE_OPTIONS);
+      return {bitmap, dx, dy};
+    }
+
+    /** Fetch a DEM tile (+ neighbour borders) and render it to an opaque slope/aspect color ImageBitmap. */
+    async function loadAnalysisTile(mode, z, x, y, signal) {
+      const centerBlob = await fetchDemBlob(z, x, y, signal);
+      const [dem, ...strips] = await Promise.all([
+        createImageBitmap(centerBlob, DECODE_OPTIONS),
+        ...NEIGHBOURS.map((nb) => borderStrip(centerBlob, z, x, y, nb, signal))
+      ]);
       try {
-        return renderAnalysisTile(dem, mode, z, y);
+        return renderAnalysisTile(dem, strips, mode, z, y);
       } finally {
         dem.close();
+        strips.forEach((s) => s.bitmap.close());
       }
     }
 
