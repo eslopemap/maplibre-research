@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <title>MapLibre 6.18: raster-layer-blend with a pattern on a real vector basemap (swisstopo)</title>
-  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@6.18.0/dist/maplibre-gl.css" />
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@6.22.0/dist/maplibre-gl.css" />
   <style>
     html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; }
     body { display: grid; grid-template: auto 1fr / 1fr 1fr; }
@@ -27,7 +27,7 @@
         <option value="belowSymbols">below first symbol layer</option>
         <option value="aboveBackground">just above background (below all vector)</option>
       </select></label>
-    <label>opacity <input id="opacity" type="range" min="0" max="1" step="0.05" value="1"></label>
+    <label>opacity <input id="opacity" type="range" min="0" max="1" step="0.05" value="0.8"></label>
     <span id="status"></span>
   </div>
   <div class="map" id="left"><h3>swisstopo vector, no terrain</h3></div>
